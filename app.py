@@ -13,6 +13,7 @@ from auth import check_password
 from typing import List, Dict
 from models.classic_zscore import classic_zscore, konfidenzintervall
 from models.loo_zscore import loo_zscore, konfidenzintervall_loo
+from models.mad_zscore import mad_zscore, DEFAULT_THRESHOLD_MAD
 
 # utils von CLAUDE geschrieben
 from utils.data_processing import (
@@ -50,6 +51,10 @@ GERAETE_TYPEN = ['EHKV', 'WMZ', 'KWZ', 'WWZ', 'STR']
 # methoden-namen-mapping
 METHODE_CLASSIC = "Klassischer Z-Score"
 METHODE_LOO = "Leave-One-Out Z-Score"
+METHODE_MAD = "MAD"
+
+# kurze Schlüssel für Modelle und Plots
+METHODEN_KEYS = {METHODE_CLASSIC: "classic", METHODE_MAD: "mad", METHODE_LOO: "loo"}
 
 def setup_page():
     """ Konfigurieren der Streamlit-Start Seite mit Titel und Layout """
@@ -77,7 +82,7 @@ def sidebar_controls():
         st.subheader("mathematisches Modell")
         methode = st.radio(
         "Wählen Sie eine Modell:",
-        [METHODE_CLASSIC, METHODE_LOO],
+        [METHODE_CLASSIC, METHODE_MAD, METHODE_LOO],
         )
 
         st.divider()
@@ -90,6 +95,9 @@ def sidebar_controls():
         elif methode == METHODE_LOO:
             default_threshold = DEFAULT_THRESHOLD_LOO
             threshold_range = (1.5, 4.0)
+        elif methode == METHODE_MAD:
+            default_threshold = DEFAULT_THRESHOLD_MAD             # MAD ohne 1.4826 -> eigene Skala
+            threshold_range = (1.5, 8.0)
         else:
             default_threshold = 2.0
             threshold_range = (1.0, 4.0)
@@ -103,7 +111,9 @@ def sidebar_controls():
         )
 
         # Info-Box für LOO-Methode
-        if methode == METHODE_LOO:
+        if methode == METHODE_LOO and GEBAEUDE_MODUS:
+            st.info("💡 **Jeder** Monat wird gegen alle übrigen Monate der Wohnung geprüft.")
+        elif methode == METHODE_LOO:
             st.info("💡 Der **letzte** Zählerstand wird gegen alle vorherigen geprüft.")
 
         st.divider()
@@ -346,6 +356,8 @@ def analyse(
         ergebniss = classic_zscore(verbrauch_liste, threshold)
     elif methode == METHODE_LOO:
         ergebniss = loo_zscore(verbrauch_liste, threshold)
+    elif methode == METHODE_MAD:
+        ergebniss = mad_zscore(verbrauch_liste, threshold)
     else:
         raise ValueError(f"Unbekannte Methode: {methode}")
 
@@ -410,6 +422,8 @@ def zeige_ergebnisse(
             methode_key = "classic"
         elif methode == METHODE_LOO:
             methode_key = "loo"
+        elif methode == METHODE_MAD:
+            methode_key = "mad"
         else:
             methode_key = "unknown"
 
@@ -452,7 +466,7 @@ def main():
     # --- Gebäude-Modus: zum Zurückbauen GEBAEUDE_MODUS = False setzen ---
     if GEBAEUDE_MODUS:
         modus = verbrauch_modus()
-        gebaeude_ansicht(einstellungen, modus, analyse, MIN_DATENPUNKTE)
+        gebaeude_ansicht(einstellungen, modus, METHODEN_KEYS[einstellungen['methode']])
         return
     # ---------------------------------------------------------------------
 

@@ -1,11 +1,12 @@
 """
 Gebäude-Ansicht: mehrere Wohnungen in Tabs + vertikaler Vergleich
 
-Pro Wohnung (Tab "Wohnung 1", "Wohnung 2", ...):
-    horizontal -> Verbrauch der Wohnung vs. ihre eigene Historie (gewählte Methode aus der Sidebar)
+Jeder Monatswert jeder Wohnung wird zweimal geprüft (Logik in models/gebaeude_vergleich.py):
+    horizontal -> vs. eigene Historie (Methode aus der Sidebar: Z-Score, MAD, LOO)
+    vertikal   -> vs. die anderen BEWOHNTEN Wohnungen im selben Monat (LOO Z-Score)
+Anomalie nur, wenn beides zutrifft. Steigt das ganze Haus -> nur Hinweis.
 
-Letzter Tab "Gebäude-Vergleich":
-    vertikal   -> Monatsverbrauch jeder Wohnung vs. die anderen Wohnungen im selben Monat
+Leere Tabs und Monate mit 0 Verbrauch gelten als Leerstand und zählen nicht zum Hausdurchschnitt.
 
 ZURÜCKBAUEN:
     - schnell:     in app.py  GEBAEUDE_MODUS = False  setzen -> alte Einzelgeräte-Ansicht
@@ -16,15 +17,17 @@ import streamlit as st
 import pandas as pd
 
 from models.gebaeude_vergleich import (
-    pruefe_gebaeude_monat,
-    DEFAULT_THRESHOLD_GEBAEUDE,
-    MIN_NACHBARN
+    pruefe_gebaeude,
+    DEFAULT_THRESHOLD_HAUS,
+    MIN_NACHBARN,
+    STATUS_ANOMALIE,
+    STATUS_OHNE_HAUS,
+    STATUS_HINWEIS
 )
 from utils.data_processing import (
     berechne_verbrauch_aus_zaehlerstand,
     konvertiere_zu_dataframe
 )
-from utils.visualization import plot_anomalie_erkennung
 
 
 # ============================================================
@@ -34,7 +37,17 @@ ANZAHL_WOHNUNGEN_DEFAULT = 3
 MAX_WOHNUNGEN = 10
 KEY_PREFIX = "geb_"                      # alle Eingabefelder dieser Ansicht beginnen damit (für Reset)
 GERAETE_TYPEN = ['EHKV', 'WMZ', 'KWZ', 'WWZ', 'STR']
-FARBE_ANOMALIE = 'background-color: #f8d7da'   # hellrot für auffällige Zellen
+LEGENDE = """
+| Symbol | Bedeutung |
+|---|---|
+| 🔴 | **Anomalie** - weicht von eigener Historie UND vom Haus ab |
+| 🟠 | Anomalie ohne Hausabgleich - zu wenig bewohnte Nachbarn in dem Monat |
+| 🟡 | Hinweis - auffällig, aber das ganze Haus hat sich ähnlich verändert |
+| 🔵 | Info - für die Wohnung normal, aber anders als der Rest des Hauses |
+| ✅ | ok |
+| ⚪ | zu wenig eigene Monate für die horizontale Prüfung |
+| ⚫ | 0-Verbrauch -> Leerstand? (zählt nicht zum Hausdurchschnitt) |
+"""
 
 
 def gebaeude_sidebar() -> dict:
@@ -51,21 +64,21 @@ def gebaeude_sidebar() -> dict:
             step=1
         )
 
-        threshold_gebaeude = st.slider(
-            "Schwelle Gebäude-Score (MAD)",
+        threshold_haus = st.slider(
+            "Schwelle Hausvergleich (LOO Z-Score)",
             min_value=1.5,
-            max_value=6.0,
-            value=DEFAULT_THRESHOLD_GEBAEUDE,
+            max_value=4.0,
+            value=DEFAULT_THRESHOLD_HAUS,
             step=0.1,
-            help="Ab diesem |Score| weicht eine Wohnung auffällig vom Rest des Hauses ab"
+            help="Ab diesem |Z| weicht eine Wohnung auffällig vom Rest des Hauses ab"
         )
 
-        st.caption(f"Prüfbar ab {MIN_NACHBARN + 1} Wohnungen. "
-                   "Aussagekräftig erst ab ca. 5 Wohnungen.")
+        st.caption(f"Hausvergleich ab {MIN_NACHBARN + 1} bewohnten Wohnungen im Monat. "
+                   "Leerstand zählt nicht mit.")
 
     return {
         'anzahl_wohnungen': int(anzahl_wohnungen),
-        'threshold_gebaeude': threshold_gebaeude
+        'threshold_haus': threshold_haus
     }
 
 
@@ -136,124 +149,67 @@ def baue_verbrauch(datum_liste, wert_liste, tausch_liste, modus) -> pd.DataFrame
     return konvertiere_zu_dataframe(datum_liste, wert_liste, 'Verbrauch')
 
 
-def zeige_horizontal(daten: pd.DataFrame, einstellungen: dict, analyse_fn, min_datenpunkte: int):
-    """ Horizontale Prüfung einer Wohnung gegen ihre eigene Historie """
-    st.markdown("#### Horizontal: Wohnung vs. eigene Historie")
-
-    if len(daten) < min_datenpunkte:
-        st.info(f"Nur {len(daten)} Verbrauchswerte - mindestens {min_datenpunkte} nötig.")
-        return
-
-    ergebnis = analyse_fn(daten, einstellungen['methode'], einstellungen['threshold'])
-    methode_key = "loo" if "Leave-One-Out" in einstellungen['methode'] else "classic"
-
-    if methode_key == "loo":
-        if ergebnis['ist_anomalie']:
-            st.warning(f"⚠️ Letzter Wert ({ergebnis['letzter_wert']:.2f}) ist eine **Anomalie** "
-                       f"(Z = {ergebnis['z_score']:.2f})")
-        else:
-            st.success(f"✅ Letzter Wert ({ergebnis['letzter_wert']:.2f}) im Normalbereich "
-                       f"(Z = {ergebnis['z_score']:.2f})")
-    else:
-        anzahl = int(sum(ergebnis['anomalien']))
-        if anzahl > 0:
-            st.warning(f"⚠️ {anzahl} Anomalie(n) in der Historie")
-        else:
-            st.success("✅ Keine Anomalien in der Historie")
-
-    st.pyplot(plot_anomalie_erkennung(daten, ergebnis, methode_key))
-
-
-def berechne_vertikal(verbrauch_je_wohnung: dict, meta: dict, threshold: float) -> pd.DataFrame:
-    """
-    Vertikale Prüfung für jeden Monat: jede Wohnung vs. die anderen Wohnungen.
-
-    Die Verbräuche werden dem Monat ihres Ablesedatums zugeordnet.
-    Mehrere Werte einer Wohnung im selben Monat werden summiert.
-    """
-    # 1. alle Wohnungen in eine lange Tabelle: Gebaeude | Mieter | Typ | Monat | Verbrauch
+def baue_monatstabelle(verbrauch_je_wohnung: dict) -> pd.DataFrame:
+    """ Alle Wohnungen in eine lange Tabelle: Wohnung | Monat | Verbrauch """
     teile = []
     for name, daten in verbrauch_je_wohnung.items():
-        teil = pd.DataFrame({
-            'Gebaeude': meta['anlagen_nr'] or 'Gebäude',
-            'Mieter': name,
-            'Typ': meta['geraete_typ'],
+        teile.append(pd.DataFrame({
+            'Wohnung': name,
             'Monat': pd.to_datetime(daten['Datum']).dt.to_period('M').astype(str),
             'Verbrauch': daten['Verbrauch'].values
-        })
-        teile.append(teil)
-    lang = pd.concat(teile, ignore_index=True)
-
-    # 2. jeden Monat einzeln prüfen
-    ergebnisse = []
-    for monat in sorted(lang['Monat'].unique()):
-        res = pruefe_gebaeude_monat(lang, meta['anlagen_nr'] or 'Gebäude',
-                                    meta['geraete_typ'], monat, threshold)
-        res['Monat'] = monat
-        ergebnisse.append(res)
-
-    return pd.concat(ergebnisse, ignore_index=True)
+        }))
+    return pd.concat(teile, ignore_index=True)
 
 
-def zeige_vertikal_kurz(vertikal: pd.DataFrame, wohnung: str):
-    """ Im Wohnungs-Tab: Ergebnis des Gebäude-Vergleichs für den letzten Monat dieser Wohnung """
-    st.markdown("#### Vertikal: Wohnung vs. andere Wohnungen (letzter Monat)")
+def zeige_wohnung(ergebnis: pd.DataFrame, wohnung: str):
+    """ Im Wohnungs-Tab: Status jedes Monats dieser Wohnung """
+    zeilen = ergebnis[ergebnis['Wohnung'] == wohnung]
 
-    zeilen = vertikal[vertikal['Mieter'] == wohnung]
-    if zeilen.empty:
-        st.info("Keine Verbrauchswerte für den Vergleich.")
-        return
+    anomalien = zeilen['Status'].isin([STATUS_ANOMALIE, STATUS_OHNE_HAUS]).sum()
+    hinweise = (zeilen['Status'] == STATUS_HINWEIS).sum()
 
-    z = zeilen.iloc[-1]                     # letzter Monat (Monate sind sortiert)
-    if not z['pruefbar']:
-        st.info(f"{z['Monat']}: nicht prüfbar - {z['grund']}")
-    elif z['ist_anomalie']:
-        st.warning(f"⚠️ {z['Monat']}: {z['verhaeltnis']:.2f}× Gebäude-Median "
-                   f"({z['Verbrauch']:.2f} vs. {z['median_nachbarn']:.2f}), Score = {z['score']:.2f}")
+    if anomalien:
+        st.warning(f"⚠️ {anomalien} Anomalie(n), {hinweise} Hinweis(e)")
+    elif hinweise:
+        st.info(f"🟡 Keine Anomalie, aber {hinweise} Hinweis(e): das ganze Haus hat sich verändert")
     else:
-        st.success(f"✅ {z['Monat']}: {z['verhaeltnis']:.2f}× Gebäude-Median, Score = {z['score']:.2f}")
+        st.success("✅ Keine Anomalien")
 
+    # Verlauf: Wohnung vs. Durchschnitt der anderen bewohnten Wohnungen
+    st.line_chart(zeilen.set_index('Monat')[['Verbrauch', 'Haus_Mittel']]
+                  .rename(columns={'Haus_Mittel': 'Ø andere Wohnungen'}))
 
-def zeige_vertikal_gesamt(vertikal: pd.DataFrame):
-    """ Tab "Gebäude-Vergleich": alle Monate × alle Wohnungen """
-    st.markdown("#### Monatsverbrauch je Wohnung")
-    verbrauch = vertikal.pivot_table(index='Monat', columns='Mieter', values='Verbrauch')
-    st.line_chart(verbrauch)
-
-    st.markdown("#### Verhältnis zum Gebäude-Median (rot = auffällig)")
-    st.caption("1.00 = genau wie der Rest des Hauses, 2.00 = doppelt so viel. "
-               "Leer = nicht prüfbar (zu wenig Nachbarn oder Haus-Median ≈ 0).")
-
-    verhaeltnis = vertikal.pivot_table(index='Monat', columns='Mieter', values='verhaeltnis')
-    anomalie = vertikal.pivot_table(index='Monat', columns='Mieter',
-                                    values='ist_anomalie', aggfunc='max').reindex_like(verhaeltnis)
-
-    # färbt jede Zelle rot, deren ist_anomalie == True ist
-    styler = verhaeltnis.style.format("{:.2f}", na_rep="").apply(
-        lambda _: anomalie.replace({True: FARBE_ANOMALIE, False: ''}).fillna(''), axis=None
+    st.dataframe(
+        zeilen.drop(columns='Wohnung').round(2),
+        use_container_width=True, hide_index=True
     )
-    st.dataframe(styler, use_container_width=True)
-
-    auffaellig = vertikal[vertikal['ist_anomalie']]
-    if auffaellig.empty:
-        st.success("✅ Keine Wohnung weicht auffällig vom Gebäude ab.")
-    else:
-        st.warning(f"⚠️ {len(auffaellig)} auffällige(r) Monatswert(e)")
-        st.dataframe(
-            auffaellig[['Monat', 'Mieter', 'Verbrauch', 'median_nachbarn', 'verhaeltnis', 'score']],
-            use_container_width=True, hide_index=True
-        )
 
 
-def gebaeude_ansicht(einstellungen: dict, modus: str, analyse_fn, min_datenpunkte: int):
+def zeige_gebaeude_gesamt(ergebnis: pd.DataFrame):
+    """ Tab "Gebäude-Vergleich": Status aller Monate × aller Wohnungen """
+    st.markdown("#### Status je Monat und Wohnung")
+    matrix = ergebnis.pivot_table(index='Monat', columns='Wohnung', values='Status', aggfunc='first')
+    st.dataframe(matrix.map(lambda x: x[:1] if isinstance(x, str) else ''),  # nur das Symbol
+                 use_container_width=True)
+    st.markdown(LEGENDE)
+
+    st.markdown("#### Monatsverbrauch je Wohnung")
+    st.line_chart(ergebnis.pivot_table(index='Monat', columns='Wohnung', values='Verbrauch'))
+
+    auffaellig = ergebnis[ergebnis['Status'].isin([STATUS_ANOMALIE, STATUS_OHNE_HAUS, STATUS_HINWEIS])]
+    if not auffaellig.empty:
+        st.markdown("#### Auffällige Monatswerte")
+        st.dataframe(auffaellig.round(2), use_container_width=True, hide_index=True)
+
+
+def gebaeude_ansicht(einstellungen: dict, modus: str, methode_key: str):
     """
     Hauptfunktion der Gebäude-Ansicht (wird aus app.py main() aufgerufen).
 
     Args:
         einstellungen: Sidebar-Einstellungen aus app.py (methode, threshold, anzahl_historie)
         modus: "kumulierend" oder "reset"
-        analyse_fn: analyse()-Funktion aus app.py (horizontale Prüfung)
-        min_datenpunkte: Mindestanzahl Verbrauchswerte für die horizontale Prüfung
+        methode_key: horizontale Methode als Kurzname ("classic", "mad", "loo")
     """
     geb_einst = gebaeude_sidebar()
     meta = input_gebaeude_meta()
@@ -283,27 +239,31 @@ def gebaeude_ansicht(einstellungen: dict, modus: str, analyse_fn, min_datenpunkt
     if not analyse_button:
         return
 
-    # Verbrauch je Wohnung berechnen
+    # Verbrauch je Wohnung berechnen (leere Tabs = Leerstand -> fallen hier schon raus)
     verbrauch_je_wohnung = {}
     for name, (geraete_nr, datum, wert, tausch) in eingaben.items():
         if len(datum) >= 2 or (modus == "reset" and len(datum) >= 1):
             verbrauch_je_wohnung[name] = baue_verbrauch(datum, wert, tausch, modus)
 
-    if len(verbrauch_je_wohnung) < 2:
-        st.error("Mindestens 2 Wohnungen mit Daten nötig.")
+    if not verbrauch_je_wohnung:
+        st.error("Keine Daten eingetragen.")
         return
 
-    vertikal = berechne_vertikal(verbrauch_je_wohnung, meta, geb_einst['threshold_gebaeude'])
+    ergebnis = pruefe_gebaeude(
+        baue_monatstabelle(verbrauch_je_wohnung),
+        methode_key,
+        einstellungen['threshold'],
+        geb_einst['threshold_haus']
+    )
 
     # Ergebnisse unter die Eingaben in den jeweiligen Tab schreiben
     for name, tab in zip(namen, tabs):
         with tab:
             st.divider()
             if name not in verbrauch_je_wohnung:
-                st.info("Keine Daten eingetragen.")
+                st.info("Keine Daten -> wird als Leerstand behandelt.")
                 continue
-            zeige_horizontal(verbrauch_je_wohnung[name], einstellungen, analyse_fn, min_datenpunkte)
-            zeige_vertikal_kurz(vertikal, name)
+            zeige_wohnung(ergebnis, name)
 
     with tabs[-1]:
-        zeige_vertikal_gesamt(vertikal)
+        zeige_gebaeude_gesamt(ergebnis)

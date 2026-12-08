@@ -1,173 +1,213 @@
 """
-Gebäude-Vergleich (vertikale Prüfung / Querschnitt)
+Gebäude-Vergleich: horizontale + vertikale Prüfung kombiniert (Backoffice)
 
-Horizontal (loo_zscore.py):  Mieter vs. seine EIGENE Historie
-Vertikal   (diese Datei):    Mieter vs. die ANDEREN Mieter im selben Gebäude, im selben Monat
+Für JEDEN Monatswert einer Wohnung zwei Fragen:
 
-Idee: Alle Mieter eines Gebäudes erleben dasselbe Wetter im selben Monat.
-Weicht einer stark vom Rest des Hauses ab, ist das verdächtig - auch wenn
-der Wert in seine eigene Historie noch passt (z.B. Zähler langsam defekt).
+1. Horizontal: Passt der Wert zur eigenen Historie der Wohnung?
+   -> Methode frei wählbar: Z-Score, MAD oder LOO Z-Score
+      (LOO hier für JEDEN Monat: der geprüfte Monat wird aus der Historie herausgenommen)
 
-Methode: Leave-One-Out + Median/MAD
-- Der geprüfte Mieter wird aus der Vergleichsgruppe ausgeschlossen (wie bei LOO)
-- Median statt Mittelwert, weil Gebäude oft nur 4-10 Mieter haben
-  und ein einzelner Ausreißer den Mittelwert sofort verzieht
-- MAD bewusst OHNE Faktor 1.4826 (gleiche Entscheidung wie im restlichen Projekt)
+2. Vertikal: Passt der Wert zu den anderen Wohnungen im selben Monat?
+   -> immer LOO Z-Score: Familie Müller wird gegen den Durchschnitt der ANDEREN geprüft,
+      damit ein Ausreißer den Hausdurchschnitt nicht selbst nach oben zieht
+   -> VERTIKAL_RELATIV = True: verglichen wird nicht der absolute Verbrauch, sondern
+      "Verbrauch / eigenes Normalniveau" (Median der übrigen eigenen Monate).
+      Grund: Eine große Wohnung (immer +25%) wäre sonst in jedem kalten Monat auffällig.
+
+      Beispiel kalter Dezember, ganzes Haus +80%:
+          Schmidt: 232 kWh / normal 129 = 1.80
+          andere:  1.78, 1.81, 1.79 ...      -> passt zum Haus -> nur Hinweis
+      Beispiel September, nur Müller:
+          Müller:  310 kWh / normal 101 = 3.07
+          andere:  1.00, 0.98, 1.02 ...      -> passt NICHT zum Haus -> Anomalie
+
+Leerstand (Verbrauch <= LEERSTAND_GRENZE) zählt NICHT zum Hausdurchschnitt
+und NICHT zur eigenen Historie - sonst ziehen leere Wohnungen alles nach unten.
+
+Entscheidung:
+    horizontal auffällig + vertikal auffällig (gleiche Richtung)  -> 🔴 Anomalie
+    horizontal auffällig + vertikal normal                         -> 🟡 Hinweis: ganzes Haus verändert
+    horizontal auffällig + vertikal nicht prüfbar                  -> 🟠 Anomalie (ohne Hausabgleich)
+    horizontal normal    + vertikal auffällig                      -> 🔵 Info: weicht vom Haus ab
+    horizontal normal    + vertikal normal                         -> ✅ ok
 """
 
 import numpy as np
 import pandas as pd
-from typing import List, Dict
+from typing import List, Tuple
+
+from models.classic_zscore import classic_zscore
+from models.mad_zscore import mad_zscore
+from models.loo_zscore import loo_zscore
 
 # ============================================================
 # KONFIGURATION
 # ============================================================
-DEFAULT_THRESHOLD_GEBAEUDE = 3.0   # ab welchem |Score| gilt der Mieter als auffällig
-MIN_NACHBARN = 2                   # weniger Vergleichsmieter -> keine Aussage möglich
-                                   # (2 = ab 3 Wohnungen prüfbar; statistisch belastbar erst ab ca. 4-5 Nachbarn)
-MIN_MEDIAN_NACHBARN = 1.0          # Gebäude-Median darunter (z.B. Heizung im Sommer) -> nicht prüfen
+DEFAULT_THRESHOLD_HAUS = 2.0        # LOO Z-Score Schwelle für den Hausvergleich
+MIN_NACHBARN = 2                    # mind. 2 andere BEWOHNTE Wohnungen im Monat (Std braucht 2 Werte)
+LEERSTAND_GRENZE = 0.0              # Monatsverbrauch <= diesem Wert gilt als Leerstand
+MIN_HISTORIE = 5                    # mind. so viele bewohnte Monate für die horizontale Prüfung
+MIN_ABWEICHUNG_HAUS = 0.20          # zusätzlich mind. 20% Abweichung vom Haus nötig
+                                    # (sonst wird bei sehr einheitlichem Haus schon +4% auffällig)
+VERTIKAL_RELATIV = True             # True = Veränderung vergleichen (fair für große Wohnungen)
+                                    # False = absoluten Verbrauch vergleichen
 
-# Spaltennamen im DataFrame (anpassen, falls die CSV anders heißt)
-SPALTE_GEBAEUDE = 'Gebaeude'
-SPALTE_MIETER = 'Mieter'
-SPALTE_TYP = 'Typ'
-SPALTE_MONAT = 'Monat'
-SPALTE_VERBRAUCH = 'Verbrauch'
+STATUS_LEER = "⚫ Leerstand?"
+STATUS_ZU_WENIG = "⚪ zu wenig Historie"
+STATUS_OK = "✅ ok"
+STATUS_INFO = "🔵 Info: weicht vom Haus ab"
+STATUS_HINWEIS = "🟡 Hinweis: ganzes Haus verändert"
+STATUS_OHNE_HAUS = "🟠 Anomalie (ohne Hausabgleich)"
+STATUS_ANOMALIE = "🔴 Anomalie"
 
 
-def gebaeude_vergleich(
-        verbrauch_mieter: float,
-        verbrauch_nachbarn: List[float],
-        threshold: float = DEFAULT_THRESHOLD_GEBAEUDE,
-        min_nachbarn: int = MIN_NACHBARN
-) -> Dict:
+def horizontal_pro_monat(werte: List[float], methode: str, threshold: float) -> Tuple[list, list]:
     """
-    Vergleicht EINEN Mieter mit den anderen Mietern im selben Gebäude (ein Monat, ein Gerätetyp).
-
-    Beispiel:
-        verbrauch_mieter   = 310
-        verbrauch_nachbarn = [95, 110, 102, 120, 98]
-
-        1. Median der Nachbarn:            102
-        2. Abweichungen vom Median:        [7, 8, 0, 18, 4]
-        3. MAD (Median der Abweichungen):  7
-        4. Score: (310 - 102) / 7 = 29.7
-        5. Bei threshold=3.0: AUFFÄLLIG (29.7 > 3.0)
-        6. Verhältnis: 310 / 102 = 3.04 -> Mieter verbraucht 3x so viel wie das Haus
+    Horizontale Prüfung: Score und Anomalie-Flag für JEDEN Wert einer Wohnung.
 
     Args:
-        verbrauch_mieter: Monatsverbrauch des geprüften Mieters
-        verbrauch_nachbarn: Monatsverbräuche der anderen Mieter (OHNE den geprüften)
-        threshold: Ab welchem |Score| gilt der Mieter als auffällig
-        min_nachbarn: Mindestanzahl Vergleichsmieter, sonst 'nicht prüfbar'
+        werte: Monatsverbräuche einer Wohnung (chronologisch, ohne Leerstand)
+        methode: "classic", "mad" oder "loo"
+        threshold: Schwelle der gewählten Methode
 
     Returns:
-        {
-            'median_nachbarn': float,
-            'mad_nachbarn': float,
-            'score': float,              # robuster Abstand zum Gebäude-Median
-            'verhaeltnis': float,        # Mieter / Gebäude-Median (1.0 = genau wie das Haus)
-            'ist_anomalie': bool,
-            'pruefbar': bool,            # False wenn zu wenig Nachbarn oder Median ~ 0
-            'grund': str,                # Erklärung, falls nicht prüfbar
-            'anzahl_nachbarn': int,
-            'methode': str,
-            'threshold': float
-        }
+        (z_liste, anomalie_liste) - je ein Eintrag pro Monat
     """
-    nachbarn = np.array(verbrauch_nachbarn, dtype=float)
+    if methode == "loo":
+        z_liste, anomalie_liste = [], []
+        for i in range(len(werte)):
+            andere = werte[:i] + werte[i + 1:]               # Monat i herausnehmen
+            e = loo_zscore(andere + [werte[i]], threshold)   # loo_zscore prüft den LETZTEN Wert
+            z_liste.append(e['z_score'])
+            anomalie_liste.append(e['ist_anomalie'])
+        return z_liste, anomalie_liste
 
-    ergebnis = {
-        'median_nachbarn': np.nan,
-        'mad_nachbarn': np.nan,
-        'score': np.nan,
-        'verhaeltnis': np.nan,
-        'ist_anomalie': False,
-        'pruefbar': True,
-        'grund': '',
-        'anzahl_nachbarn': len(nachbarn),
-        'methode': 'Gebäude-Vergleich (LOO Median/MAD)',
-        'threshold': float(threshold)
-    }
+    if methode == "mad":
+        e = mad_zscore(werte, threshold)
+        return e['z_score'], e['anomalien']
 
-    # Prüfung 1: genug Vergleichsmieter?
-    if len(nachbarn) < min_nachbarn:
-        ergebnis['pruefbar'] = False
-        ergebnis['grund'] = f"Nur {len(nachbarn)} Nachbarn (min. {min_nachbarn})"
-        return ergebnis
+    if methode == "classic":
+        e = classic_zscore(werte, threshold)
+        if e is None:                                       # classic_zscore gibt bei Std = 0 nichts zurück
+            return [0.0] * len(werte), [False] * len(werte)
+        return list(e['z_score']), list(e['anomalien'])
 
-    median = np.median(nachbarn)
-    mad = np.median(np.abs(nachbarn - median))
-
-    ergebnis['median_nachbarn'] = float(median)
-    ergebnis['mad_nachbarn'] = float(mad)
-
-    # Prüfung 2: verbraucht das Haus überhaupt etwas? (Heizung im Sommer -> alles ~0)
-    if median < MIN_MEDIAN_NACHBARN:
-        ergebnis['pruefbar'] = False
-        ergebnis['grund'] = f"Gebäude-Median {median:.2f} zu klein (z.B. Sommer)"
-        return ergebnis
-
-    ergebnis['verhaeltnis'] = float(verbrauch_mieter / median)
-
-    # Score berechnen
-    if mad == 0:
-        # alle Nachbarn (fast) identisch -> jede Abweichung ist auffällig
-        if verbrauch_mieter == median:
-            score = 0.0
-        else:
-            score = np.inf if verbrauch_mieter > median else -np.inf
-    else:
-        score = (verbrauch_mieter - median) / mad
-
-    ergebnis['score'] = float(score)
-    ergebnis['ist_anomalie'] = bool(abs(score) > threshold)
-
-    return ergebnis
+    raise ValueError(f"Unbekannte Methode: {methode}")
 
 
-def pruefe_gebaeude_monat(
+def haus_vergleich(verbrauch: float, nachbarn: List[float], threshold: float) -> dict:
+    """
+    Vertikale Prüfung: EINE Wohnung gegen die anderen bewohnten Wohnungen im selben Monat.
+
+    Beispiel mit absoluten Werten (Familie Müller = 300, Nachbarn = [100, 120, 90, 110, 105]):
+        Mittelwert OHNE Müller:  105
+        Std OHNE Müller:         11.2
+        Z = (300 - 105) / 11.2 = 17.4  -> auffällig
+
+        Mit Müller im Durchschnitt wären es 137.5 - der Ausreißer würde sich selbst "verstecken".
+    """
+    if len(nachbarn) < MIN_NACHBARN:
+        return {'pruefbar': False, 'z': np.nan, 'ist_anomalie': False, 'haus_mittel': np.nan}
+
+    e = loo_zscore(list(nachbarn) + [verbrauch], threshold)
+
+    # Z-Score allein reicht nicht: bei fast gleichen Nachbarn ist die Std winzig
+    # -> zusätzlich muss die Abweichung vom Hausmittel spürbar sein
+    mittel = e['mittelwert']
+    abweichung = abs(verbrauch - mittel) / mittel if mittel > 0 else np.inf
+    ist_anomalie = e['ist_anomalie'] and abweichung >= MIN_ABWEICHUNG_HAUS
+
+    return {'pruefbar': True, 'z': e['z_score'], 'ist_anomalie': ist_anomalie,
+            'haus_mittel': mittel}
+
+
+def entscheide(leer, h_pruefbar, h_anomalie, h_z, v_pruefbar, v_anomalie, v_z) -> str:
+    """ Kombiniert horizontal + vertikal zu einem Status (siehe Tabelle oben) """
+    if leer:
+        return STATUS_LEER
+    if not h_pruefbar:
+        return STATUS_ZU_WENIG
+    if not h_anomalie:
+        return STATUS_INFO if (v_pruefbar and v_anomalie) else STATUS_OK
+    if not v_pruefbar:
+        return STATUS_OHNE_HAUS
+    # Anomalie nur, wenn beide in DIESELBE Richtung zeigen (beide zu hoch oder beide zu niedrig)
+    if v_anomalie and np.sign(h_z) == np.sign(v_z):
+        return STATUS_ANOMALIE
+    return STATUS_HINWEIS
+
+
+def pruefe_gebaeude(
         df: pd.DataFrame,
-        gebaeude: str,
-        typ,
-        monat,
-        threshold: float = DEFAULT_THRESHOLD_GEBAEUDE,
-        min_nachbarn: int = MIN_NACHBARN
+        methode: str,
+        threshold_horizontal: float,
+        threshold_haus: float = DEFAULT_THRESHOLD_HAUS
 ) -> pd.DataFrame:
     """
-    Prüft ALLE Mieter eines Gebäudes für einen Monat und einen Gerätetyp.
-
-    Erwartet monatliche Verbräuche (bereits auf volle Monate interpoliert).
-    Hat ein Mieter mehrere Geräte desselben Typs (z.B. 5 EHKV), werden sie summiert.
+    Prüft alle Monatswerte aller Wohnungen eines Gebäudes.
 
     Args:
-        df: DataFrame mit den Spalten aus der KONFIGURATION oben
-        gebaeude: Gebäude-ID
-        typ: Gerätetyp (z.B. 100 für EHKV) - nur gleiche Typen sind vergleichbar
-        monat: Monat (gleiches Format wie in der Spalte SPALTE_MONAT)
-        threshold: Score-Schwelle
+        df: Spalten 'Wohnung', 'Monat' (z.B. "2024-03"), 'Verbrauch'
+        methode: horizontale Methode ("classic", "mad", "loo")
+        threshold_horizontal: Schwelle der horizontalen Methode
+        threshold_haus: LOO-Schwelle für den Hausvergleich
 
     Returns:
-        DataFrame mit einer Zeile pro Mieter und dem Prüfergebnis
+        DataFrame: Wohnung | Monat | Verbrauch | Haus_Mittel | Z_horizontal | Z_Haus | Status
     """
-    # Filter: nur dieses Gebäude, dieser Typ, dieser Monat
-    maske = (
-        (df[SPALTE_GEBAEUDE] == gebaeude) &
-        (df[SPALTE_TYP] == typ) &
-        (df[SPALTE_MONAT] == monat)
-    )
+    # ein Wert pro Wohnung und Monat (mehrere Ablesungen im Monat -> Summe)
+    df = df.groupby(['Wohnung', 'Monat'], as_index=False)['Verbrauch'].sum()
+    df = df.sort_values(['Wohnung', 'Monat']).reset_index(drop=True)
+    df['leer'] = df['Verbrauch'] <= LEERSTAND_GRENZE
 
-    # Summe pro Mieter (mehrere Geräte in einer Wohnung -> ein Wert)
-    pro_mieter = df[maske].groupby(SPALTE_MIETER)[SPALTE_VERBRAUCH].sum()
+    df['Z_horizontal'] = np.nan
+    df['h_anomalie'] = False
+    df['h_pruefbar'] = False
+    df['Z_Haus'] = np.nan
+    df['v_anomalie'] = False
+    df['v_pruefbar'] = False
+    df['Haus_Mittel'] = np.nan
 
-    zeilen = []
-    for mieter, verbrauch in pro_mieter.items():
-        nachbarn = pro_mieter.drop(mieter).tolist()        # Leave-One-Out
-        ergebnis = gebaeude_vergleich(verbrauch, nachbarn, threshold, min_nachbarn)
-        ergebnis[SPALTE_MIETER] = mieter
-        ergebnis[SPALTE_VERBRAUCH] = float(verbrauch)
-        zeilen.append(ergebnis)
+    # 1. horizontal: jede Wohnung gegen ihre eigenen bewohnten Monate
+    bewohnt = df[~df['leer']]
+    for wohnung, gruppe in bewohnt.groupby('Wohnung'):
+        if len(gruppe) < MIN_HISTORIE:
+            continue
+        z, anomalie = horizontal_pro_monat(gruppe['Verbrauch'].tolist(), methode, threshold_horizontal)
+        df.loc[gruppe.index, 'Z_horizontal'] = z
+        df.loc[gruppe.index, 'h_anomalie'] = anomalie
+        df.loc[gruppe.index, 'h_pruefbar'] = True
 
-    spalten = [SPALTE_MIETER, SPALTE_VERBRAUCH, 'median_nachbarn', 'verhaeltnis',
-               'score', 'ist_anomalie', 'pruefbar', 'grund', 'anzahl_nachbarn']
-    return pd.DataFrame(zeilen)[spalten] if zeilen else pd.DataFrame(columns=spalten)
+    # 2. vertikal: jede Wohnung gegen die ANDEREN bewohnten Wohnungen im selben Monat
+    #    Vergleichswert = absoluter Verbrauch oder Verbrauch / eigenes Normalniveau
+    bewohnt = df[~df['leer']].copy()
+    if VERTIKAL_RELATIV:
+        bewohnt['vergleichswert'] = np.nan
+        for wohnung, gruppe in bewohnt.groupby('Wohnung'):
+            for idx in gruppe.index:
+                eigene_andere = gruppe.drop(idx)['Verbrauch']        # eigener Monat NICHT im Normalniveau
+                if len(eigene_andere) >= 2:
+                    bewohnt.loc[idx, 'vergleichswert'] = bewohnt.loc[idx, 'Verbrauch'] / eigene_andere.median()
+    else:
+        bewohnt['vergleichswert'] = bewohnt['Verbrauch']
+
+    for monat, gruppe in bewohnt.groupby('Monat'):
+        for idx, zeile in gruppe.iterrows():
+            andere = gruppe.drop(idx)
+            df.loc[idx, 'Haus_Mittel'] = andere['Verbrauch'].mean() if len(andere) else np.nan  # nur zur Anzeige
+            if pd.isna(zeile['vergleichswert']):
+                continue                                             # zu wenig eigene Monate
+            nachbarn = andere['vergleichswert'].dropna().tolist()
+            v = haus_vergleich(zeile['vergleichswert'], nachbarn, threshold_haus)
+            df.loc[idx, 'Z_Haus'] = v['z']
+            df.loc[idx, 'v_anomalie'] = v['ist_anomalie']
+            df.loc[idx, 'v_pruefbar'] = v['pruefbar']
+
+    # 3. Entscheidung je Monatswert
+    df['Status'] = [
+        entscheide(z['leer'], z['h_pruefbar'], z['h_anomalie'], z['Z_horizontal'],
+                   z['v_pruefbar'], z['v_anomalie'], z['Z_Haus'])
+        for _, z in df.iterrows()
+    ]
+
+    return df[['Wohnung', 'Monat', 'Verbrauch', 'Haus_Mittel', 'Z_horizontal', 'Z_Haus', 'Status']]
