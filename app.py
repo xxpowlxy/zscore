@@ -29,6 +29,9 @@ from utils.visualization import (
     erstelle_fehlerreport
 )
 
+# Gebäude-Vergleich (mehrere Wohnungen in Tabs) - komplett in gebaeude_ansicht.py
+from gebaeude_ansicht import gebaeude_ansicht
+
 
 # config
 DEFAULT_THRESHOLD_CLASSIC = 1.5
@@ -36,6 +39,10 @@ DEFAULT_THRESHOLD_LOO = 2.0
 MIN_DATENPUNKTE = 5
 MAX_DATENPUNKTE = 20
 DEFAULT_HISTORIE = 12
+
+# True  = Tabs "Wohnung 1, 2, 3 ..." + Gebäude-Vergleich (vertikale Prüfung)
+# False = alte Ansicht mit einem einzelnen Gerät
+GEBAEUDE_MODUS = True
 
 # typen
 GERAETE_TYPEN = ['EHKV', 'WMZ', 'KWZ', 'WWZ', 'STR']
@@ -441,6 +448,14 @@ def main():
         st.stop()  # Stoppe die App wenn nicht eingeloggt
 
     einstellungen = sidebar_controls()           # einstellungen
+
+    # --- Gebäude-Modus: zum Zurückbauen GEBAEUDE_MODUS = False setzen ---
+    if GEBAEUDE_MODUS:
+        modus = verbrauch_modus()
+        gebaeude_ansicht(einstellungen, modus, analyse, MIN_DATENPUNKTE)
+        return
+    # ---------------------------------------------------------------------
+
     metadaten = input_meta()                     # metadaten eingabe
     modus = verbrauch_modus()
 
